@@ -136,6 +136,46 @@ def _coarse_boxes(mask, bin_size=16):
     return boxes
 
 
+def _coarse_components(mask, bin_size=16):
+    """Yield ``(y0, y1, x0, x1, sub_mask)`` for each 8-connected coarse component of ``mask``.
+
+    Connected components on a ``bin_size``-binned grid (8-connected) guarantee that no
+    8-connected fine component of ``mask`` is split across boxes, and intersecting with
+    the coarse component label guarantees overlapping bounding boxes never chop or
+    overwrite another component's pixels.
+    """
+    ny, nx = mask.shape
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return
+    gy = (ny + bin_size - 1) // bin_size
+    gx = (nx + bin_size - 1) // bin_size
+    coarse = np.zeros((gy, gx), dtype=np.bool_)
+    coarse[ys // bin_size, xs // bin_size] = True
+    lab, _ = ndi_label(coarse, structure=_TOUCHING)
+    for cid, sl in enumerate(find_objects(lab), start=1):
+        if sl is None:
+            continue
+        sl_y, sl_x = sl
+        by0 = sl_y.start * bin_size
+        by1 = min(sl_y.stop * bin_size, ny)
+        bx0 = sl_x.start * bin_size
+        bx1 = min(sl_x.stop * bin_size, nx)
+        sub = mask[by0:by1, bx0:bx1]
+        in_comp = lab[sl_y, sl_x] == cid
+        if not np.all(in_comp):
+            comp_mask = np.repeat(np.repeat(in_comp, bin_size, axis=0), bin_size, axis=1)[
+                : by1 - by0, : bx1 - bx0
+            ]
+            sub = sub & comp_mask
+        ry, rx = np.nonzero(sub)
+        if ry.size == 0:
+            continue
+        r0, r1 = int(ry.min()), int(ry.max()) + 1
+        c0, c1 = int(rx.min()), int(rx.max()) + 1
+        yield by0 + r0, by0 + r1, bx0 + c0, bx0 + c1, sub[r0:r1, c0:c1]
+
+
 def _fill_holes(sci_data, sky_map, bkg_rms_map):
     """``sci_data`` with the mean of the nearest good pixels where it is not finite or far below the sky.
 
@@ -341,10 +381,9 @@ def _filter_components(
         sub_up = binary_dilation(tracks_off[y0:y1, x0:x1], _TOUCHING, iterations=2)
         return bool(np.any(sub_up[rows - y0, cols - x0]))
 
-    # Label connected components only inside tight coarse boxes (which never
-    # split 8-connected components) rather than scanning the full image.
-    for by0, by1, bx0, bx1 in _coarse_boxes(crmask, bin_size=16):
-        sub_mask = crmask[by0:by1, bx0:bx1]
+    # Label connected components only inside disjoint coarse components (which
+    # never split 8-connected components) rather than scanning the full image.
+    for by0, by1, bx0, bx1, sub_mask in _coarse_components(crmask, bin_size=16):
         sub_y, sub_x = np.nonzero(sub_mask)
         if sub_y.size == 0:
             continue

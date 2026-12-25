@@ -174,5 +174,49 @@ class TestOccludedTrail(unittest.TestCase):
                 self.assertEqual(bool(mask[200, 350]), measured)
 
 
+class TestContourPreFilterExactness(unittest.TestCase):
+    def test_merged_boxes_preserve_row_major_candidate_order(self):
+        img = np.zeros((220, 220), dtype=np.float32)
+        img[10:150, 10:15] = 5.0   # vertical bar spanning y=10..150
+        img[50:55, 50:180] = 5.0   # horizontal bar at y=50
+        img[148:180, 10:15] = 5.0  # overlaps first box vertically after padding
+        img[172:177, 50:180] = 5.0 # horizontal bar at y=172
+        rms = np.ones_like(img)
+        cfg = {
+            "contour_params": {
+                "thresh_sig": 1.5,
+                "area_cut": 100,
+                "shape_cut": 0.5,
+                "radius_dev_cut": 0.1,
+                "min_span": 40,
+            }
+        }
+        got = streaks._contour_candidates(img, None, rms, cfg)
+        # First candidate must be the topmost vertical bar (y starts at 10), then y=52, then y=174.
+        self.assertEqual(len(got), 3)
+        self.assertLess(abs(got[0]["angle_deg"] - 90.0), 5.0)
+        self.assertLess(got[1]["clipped_endpoints"][0][1], 60.0)
+        self.assertGreater(got[2]["clipped_endpoints"][0][1], 165.0)
+
+    def test_non_surviving_clutter_at_box_border_emits_no_phantom_candidate(self):
+        img = np.zeros((300, 300), dtype=np.float32)
+        # Surviving component (large bbox, fails shape_cut -> 0 real candidates)
+        img[100:140, 100:140] = 5.0
+        # Non-surviving horizontal strip right along the padded top edge of the box
+        img[97:100, 98:142] = 5.0
+        rms = np.ones_like(img)
+        cfg = {
+            "contour_params": {
+                "thresh_sig": 1.5,
+                "area_cut": 500,
+                "shape_cut": 0.35,
+                "radius_dev_cut": 0.2,
+                "min_span": 40,
+            }
+        }
+        got = streaks._contour_candidates(img, None, rms, cfg)
+        self.assertEqual(got, [])
+
+
 if __name__ == "__main__":
     unittest.main()

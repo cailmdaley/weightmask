@@ -1007,14 +1007,15 @@ def _contour_candidates(data_sub, existing_mask, bkg_rms_map, config):
         # 1-px-padded bounding box cannot hold min_span or area_cut cannot yield
         # a candidate, so run marching squares only on merged padded boxes of
         # surviving components.
-        above = np.isfinite(data_sub) & (data_sub >= np.float32(level))
+        above = np.isfinite(data_sub) & (np.asarray(data_sub, dtype=np.float32) >= level)
         if existing_mask is not None:
             above &= ~existing_mask
         if not np.any(above):
             return []
         labeled, n_comp = ndi.label(above, structure=_TOUCHING_8)
+        surviving = np.zeros(n_comp + 1, dtype=bool)
         boxes = []
-        for sl in ndi.find_objects(labeled):
+        for comp_id, sl in enumerate(ndi.find_objects(labeled), start=1):
             if sl is None:
                 continue
             sy, sx = sl
@@ -1024,6 +1025,7 @@ def _contour_candidates(data_sub, existing_mask, bkg_rms_map, config):
                 continue
             if np.hypot(dy + 2, dx + 2) < min_span:
                 continue
+            surviving[comp_id] = True
             boxes.append((max(0, sy.start - 2), min(h, sy.stop + 2), max(0, sx.start - 2), min(w, sx.stop + 2)))
         if not boxes:
             return []
@@ -1047,10 +1049,18 @@ def _contour_candidates(data_sub, existing_mask, bkg_rms_map, config):
             sub = np.clip(data_sub[y0:y1, x0:x1], 0.0, None).astype(np.float32)
             if existing_mask is not None:
                 sub = np.where(existing_mask[y0:y1, x0:x1], 0.0, sub)
+            # Zero non-surviving >=level components inside the box so they
+            # cannot be sliced into artificial open contours at the box border.
+            sub_lab = labeled[y0:y1, x0:x1]
+            non_surv = (sub_lab > 0) & ~surviving[sub_lab]
+            if np.any(non_surv):
+                sub = np.where(non_surv, np.float32(0.0), sub)
             for c in find_contours(sub, level, fully_connected="high"):
                 c[:, 0] += y0
                 c[:, 1] += x0
                 contours.append(c)
+        # Preserve full-frame row-major discovery order across merged boxes.
+        contours.sort(key=lambda c: (float(c[:, 0].min()), float(c[c[:, 0] == c[:, 0].min(), 1].min())))
     else:
         img = np.clip(data_sub, 0.0, None).astype(np.float32)
         if existing_mask is not None:

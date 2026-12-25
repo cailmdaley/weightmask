@@ -100,6 +100,29 @@ class TestAxisLengths(unittest.TestCase):
         # degenerate one the caller would then measure.
         self.assertEqual(list(regionprops(label(np.zeros((8, 8), dtype=np.uint8)))), [])
 
+    def test_overlapping_coarse_boxes_do_not_split_components(self):
+        from weightmask.cosmics import _filter_components
+
+        crmask = np.zeros((80, 80), dtype=bool)
+        sci = np.zeros((80, 80), dtype=np.float32)
+        rms = np.ones((80, 80), dtype=np.float32)
+        sky = np.zeros((80, 80), dtype=np.float32)
+
+        # Component B: vertical segment with peak at y=12, low tail in y=16..20.
+        crmask[10:21, 20] = True
+        sci[12, 20] = 20.0
+        sci[16:21, 20] = 2.0
+
+        # Component A: L-shaped component whose coarse bbox overlaps B's tail.
+        crmask[55, 5:56] = True
+        crmask[16:56, 55] = True
+        sci[55, 5:56] = 20.0
+        sci[16:56, 55] = 20.0
+
+        got = _filter_components(crmask, sci, rms, sky, max_area=100, min_contrast=5.0)
+        self.assertTrue(np.all(got[10:21, 20]))
+        self.assertEqual(int(np.count_nonzero(got[10:21, 20])), 11)
+
 
 if __name__ == "__main__":
     unittest.main()
