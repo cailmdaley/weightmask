@@ -46,9 +46,11 @@ def _check_and_fix_edge_artifacts(bkg_map, sci_data_shape, edge_thresh):
         bkg_map[:, :edge_width],
         bkg_map[:, -edge_width:],
     ]
-    center_median = np.nanmedian(bkg_map[edge_width:-edge_width, edge_width:-edge_width])
+    center = bkg_map[edge_width:-edge_width, edge_width:-edge_width]
+    med_fn = np.median if np.all(np.isfinite(bkg_map)) else np.nanmedian
+    center_median = med_fn(center)
     for edge_region in edge_regions:
-        edge_median = np.nanmedian(edge_region)
+        edge_median = med_fn(edge_region)
         if np.isfinite(edge_median) and np.isfinite(center_median) and abs(edge_median - center_median) > edge_thresh:
             bkg_map = gaussian_filter(bkg_map, sigma=2.0)
             print(f"    Applied Gaussian smoothing to reduce edge artifacts (edge-center diff > {edge_thresh}).")

@@ -153,26 +153,42 @@ def _fill_holes(sci_data, sky_map, bkg_rms_map):
     ny, nx = sci_data.shape
     filled = np.where(good, sci_data, sky_map).astype(np.float32)
 
-    # Run uniform_filter only on padded bounding boxes around holes
-    # (clamped to image boundaries so mode='reflect' matches the full-frame filter).
+    # Run uniform_filter only on 128x128 tiles that contain both holes and nearby
+    # good pixels (clamped to image edges so mode='reflect' matches full-frame).
+    # Fixed tiling keeps a full-frame overscan border from merging into one full
+    # bounding box.
     pad = 2
-    for by0, by1, bx0, bx1 in _coarse_boxes(left, bin_size=32):
-        y0, y1 = max(0, by0 - pad), min(ny, by1 + pad)
-        x0, x1 = max(0, bx0 - pad), min(nx, bx1 + pad)
-        sub_good = good[y0:y1, x0:x1]
-        sub_left = np.zeros((y1 - y0, x1 - x0), dtype=np.bool_)
-        sub_left[by0 - y0 : by1 - y0, bx0 - x0 : bx1 - x0] = left[by0:by1, bx0:bx1]
-        sub_vals = np.where(sub_good, sci_data[y0:y1, x0:x1], 0.0).astype(np.float32)
-        sub_gf = sub_good.astype(np.float32)
-        sub_fill = filled[y0:y1, x0:x1]
-        for size in (3, 5):
-            if not np.any(sub_left):
-                break
-            weight = uniform_filter(sub_gf, size)
-            near = sub_left & (weight > 0.5 / size**2)
-            if np.any(near):
-                sub_fill[near] = uniform_filter(sub_vals, size)[near] / weight[near]
-                sub_left &= ~near
+    tile = 128
+    for ty0 in range(0, ny, tile):
+        ty1 = min(ny, ty0 + tile)
+        row_left = left[ty0:ty1]
+        if not np.any(row_left):
+            continue
+        y0, y1 = max(0, ty0 - pad), min(ny, ty1 + pad)
+        for tx0 in range(0, nx, tile):
+            tx1 = min(nx, tx0 + tile)
+            tile_left = row_left[:, tx0:tx1]
+            if not np.any(tile_left):
+                continue
+            x0, x1 = max(0, tx0 - pad), min(nx, tx1 + pad)
+            sub_good = good[y0:y1, x0:x1]
+            if not np.any(sub_good):
+                continue
+            ly0, ly1 = ty0 - y0, ty1 - y0
+            lx0, lx1 = tx0 - x0, tx1 - x0
+            sub_left = np.zeros((y1 - y0, x1 - x0), dtype=np.bool_)
+            sub_left[ly0:ly1, lx0:lx1] = tile_left
+            sub_vals = np.where(sub_good, sci_data[y0:y1, x0:x1], 0.0).astype(np.float32)
+            sub_gf = sub_good.astype(np.float32)
+            sub_fill = filled[y0:y1, x0:x1]
+            for size in (3, 5):
+                if not np.any(sub_left):
+                    break
+                weight = uniform_filter(sub_gf, size)
+                near = sub_left & (weight > 0.5 / size**2)
+                if np.any(near):
+                    sub_fill[near] = uniform_filter(sub_vals, size)[near] / weight[near]
+                    sub_left &= ~near
     return filled
 
 
@@ -325,30 +341,41 @@ def _filter_components(
         sub_up = binary_dilation(tracks_off[y0:y1, x0:x1], _TOUCHING, iterations=2)
         return bool(np.any(sub_up[rows - y0, cols - x0]))
 
-    labeled = label(np.ascontiguousarray(crmask, dtype=np.uint8), connectivity=2)
-    lids = labeled[ys_all, xs_all]
-    areas = np.bincount(lids)
-    snrs = _eval_snr(ys_all, xs_all)
-    peak = np.full(areas.size, -np.inf, dtype=snrs.dtype)
-    np.fmax.at(peak, lids, snrs)
-    keep = (areas >= min_area) & (areas <= max_area) & np.isfinite(peak) & (peak >= min_contrast)
-    large = (areas >= min_area) & (areas > max_area) & (tracks_off is not None)
-    if min_elongation > 0 or np.any(large):
-        look = large | (keep & (min_elongation > 0))
-        if np.any(look):
-            for region in regionprops(np.where(look[labeled], labeled, 0)):
-                rows, cols = region.coords.T
-                ok = True
-                if large[region.label]:
-                    ok = not (np.any(binary_erosion(region.image, _TOUCHING)) or _touches_upstream(rows, cols))
-                    if ok:
-                        snr = np.nanmedian(_eval_snr(rows, cols))
-                        ok = np.isfinite(snr) and snr >= min_contrast
-                if ok and min_elongation > 0:
-                    major, minor = _axis_lengths(region)
-                    ok = major / max(minor, 1e-9) >= min_elongation
-                keep[region.label] = ok
-    filtered[ys_all, xs_all] = keep[lids]
+    # Label connected components only inside tight coarse boxes (which never
+    # split 8-connected components) rather than scanning the full image.
+    for by0, by1, bx0, bx1 in _coarse_boxes(crmask, bin_size=16):
+        sub_mask = crmask[by0:by1, bx0:bx1]
+        sub_y, sub_x = np.nonzero(sub_mask)
+        if sub_y.size == 0:
+            continue
+        sub_lab = label(np.ascontiguousarray(sub_mask, dtype=np.uint8), connectivity=2)
+        lids = sub_lab[sub_y, sub_x]
+        areas = np.bincount(lids)
+        rows_g = sub_y + by0
+        cols_g = sub_x + bx0
+        snrs = _eval_snr(rows_g, cols_g)
+        peak = np.full(areas.size, -np.inf, dtype=snrs.dtype)
+        np.fmax.at(peak, lids, snrs)
+        keep = (areas >= min_area) & (areas <= max_area) & np.isfinite(peak) & (peak >= min_contrast)
+        large = (areas >= min_area) & (areas > max_area) & (tracks_off is not None)
+        if min_elongation > 0 or np.any(large):
+            look = large | (keep & (min_elongation > 0))
+            if np.any(look):
+                for region in regionprops(np.where(look[sub_lab], sub_lab, 0)):
+                    rr, cc = region.coords.T
+                    rr = rr + by0
+                    cc = cc + bx0
+                    ok = True
+                    if large[region.label]:
+                        ok = not (np.any(binary_erosion(region.image, _TOUCHING)) or _touches_upstream(rr, cc))
+                        if ok:
+                            snr = np.nanmedian(_eval_snr(rr, cc))
+                            ok = np.isfinite(snr) and snr >= min_contrast
+                    if ok and min_elongation > 0:
+                        major, minor = _axis_lengths(region)
+                        ok = major / max(minor, 1e-9) >= min_elongation
+                    keep[region.label] = ok
+        filtered[rows_g, cols_g] = keep[lids]
     return filtered
 
 

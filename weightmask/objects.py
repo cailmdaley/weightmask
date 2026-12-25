@@ -3,7 +3,6 @@ from typing import NamedTuple
 
 import numpy as np
 import sep
-from scipy.ndimage import binary_dilation
 from skimage.draw import ellipse
 
 from .config import section_config
@@ -95,10 +94,28 @@ def _fits_an_ellipse(objects):
     return (objects["npix"] < 1000) | (objects["npix"] >= 2.5 * np.pi * objects["a"] * objects["b"])
 
 
-def _labels_mask(segmap, labels):
-    lookup = np.zeros(int(np.max(segmap)) + 1, dtype=bool)
-    lookup[labels[labels < lookup.size]] = True
+def _labels_mask(segmap, labels, max_label=None):
+    if labels.size == 0:
+        return None
+    size = (int(np.max(segmap)) if max_label is None else int(max_label)) + 1
+    lookup = np.zeros(size, dtype=bool)
+    lookup[labels[labels < size]] = True
     return lookup[segmap]
+
+
+def _dilate_4conn(mask, iterations):
+    """Exact 4-connected binary dilation matching ``scipy.ndimage.binary_dilation``."""
+    if iterations <= 0 or not np.any(mask):
+        return mask
+    out = mask.copy()
+    buf = np.empty_like(out)
+    for _ in range(iterations):
+        buf[:] = out
+        out[1:, :] |= buf[:-1, :]
+        out[:-1, :] |= buf[1:, :]
+        out[:, 1:] |= buf[:, :-1]
+        out[:, :-1] |= buf[:, 1:]
+    return out
 
 
 def _paint_spikes(mask, objects, thresh, length_base, width):
@@ -199,8 +216,11 @@ def _detect_objects(data_sub, bkg_rms_map, existing_mask, cfg):
         seed_a, seed_b = np.maximum(seeds["a"], 1.0), np.maximum(seeds["b"], 1.0)
         seed_k = max(1.5, float(cfg["ellipse_k"]) * 0.8)
         seed_labels, elliptic = np.arange(1, len(seeds) + 1), _fits_an_ellipse(seeds)
-        for mask, chosen in ((seed_mask, np.ones(len(seeds), dtype=bool)), (handoff_mask, seed_handoff)):
-            mask |= _labels_mask(seed_segmap, seed_labels[chosen & ~elliptic])
+        n_seeds = len(seeds)
+        for mask, chosen in ((seed_mask, np.ones(n_seeds, dtype=bool)), (handoff_mask, seed_handoff)):
+            non_ell = _labels_mask(seed_segmap, seed_labels[chosen & ~elliptic], max_label=n_seeds)
+            if non_ell is not None:
+                mask |= non_ell
             chosen = chosen & elliptic
             if np.any(chosen):
                 _apply_vectorized_ellipse_mask(mask, seeds[chosen], seed_a[chosen], seed_b[chosen], seed_k)
@@ -227,9 +247,18 @@ def _detect_objects(data_sub, bkg_rms_map, existing_mask, cfg):
 
     object_mask = np.zeros(shape, dtype=bool)
     if len(keep) > 0 or len(handoff) > 0:
-        object_mask |= _labels_mask(segmap, labels[~main_handoff])
-        object_mask |= _labels_mask(seed_segmap, 1 + np.flatnonzero(~seed_handoff & ~_fits_an_ellipse(seeds)))
-        handoff_mask |= _labels_mask(segmap, labels[main_handoff])
+        n_obj = len(objects)
+        m_main = _labels_mask(segmap, labels[~main_handoff], max_label=n_obj)
+        if m_main is not None:
+            object_mask |= m_main
+        m_seed = _labels_mask(
+            seed_segmap, 1 + np.flatnonzero(~seed_handoff & ~_fits_an_ellipse(seeds)), max_label=len(seeds)
+        )
+        if m_seed is not None:
+            object_mask |= m_seed
+        m_ho = _labels_mask(segmap, labels[main_handoff], max_label=n_obj)
+        if m_ho is not None:
+            handoff_mask |= m_ho
 
         if cfg["dynamic_halo_scaling"]:
             print("  Applying capped brightness-aware halo masking...")
@@ -271,8 +300,8 @@ def _detect_objects(data_sub, bkg_rms_map, existing_mask, cfg):
         # (measured: -70% fringe leakage for +3pp mask at radius 2).
         radius = cfg["mask_dilation_radius"]
         if radius > 0:
-            object_mask = binary_dilation(object_mask, iterations=radius)
-            handoff_mask = binary_dilation(handoff_mask, iterations=radius)
+            object_mask = _dilate_4conn(object_mask, radius)
+            handoff_mask = _dilate_4conn(handoff_mask, radius)
 
     added = object_mask if existing_mask is None else object_mask & ~existing_mask.astype(bool)
     return ObjectDetection(added, handoff_mask if handoff_enabled else np.zeros(shape, dtype=bool))

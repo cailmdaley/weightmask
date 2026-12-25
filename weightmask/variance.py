@@ -349,19 +349,20 @@ def _rescale_variance_robust(inv_variance, sci_data, sky_map, obj_mask, epsilon)
     # Background should have SNR stdev of 1.0
     data_sub = sci_data - sky_map
     valid = (~obj_mask) & np.isfinite(data_sub) & np.isfinite(inv_variance) & (inv_variance > epsilon)
-    if np.count_nonzero(valid) < 100:
+    valid_idx = np.flatnonzero(valid)
+    if valid_idx.size < 100:
         return inv_variance
 
-    snr = data_sub[valid] * np.sqrt(inv_variance[valid])
+    # Subsample valid indices before sqrt so we evaluate 100k pixels instead of the full frame.
+    step = max(1, valid_idx.size // 100000)
+    sampled_idx = valid_idx[::step]
+    snr = data_sub.ravel()[sampled_idx] * np.sqrt(inv_variance.ravel()[sampled_idx])
     snr = snr[np.isfinite(snr)]
     if snr.size < 100:
         return inv_variance
 
-    # Subsample large arrays before calculating global robust statistics
-    step = max(1, snr.size // 100000)
-
     # Use Interquartile Range for robust stdev
-    robust_stdev = 0.7413 * iqr(snr[::step])
+    robust_stdev = 0.7413 * iqr(snr)
 
     if robust_stdev > 0:
         scale_factor = 1.0 / (robust_stdev**2)

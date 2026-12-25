@@ -34,6 +34,37 @@ def _bin_array(data_sub, bin_factor):
 
 
 _EDGE_BUFFER_DEFAULT = 32
+_TOUCHING_8 = np.ones((3, 3), dtype=bool)
+
+
+def _edge_bounds(existing_mask, shape, width):
+    """Usable row/column spans and band widths for :func:`_along_an_edge`."""
+    if width <= 0:
+        return None
+    usable = np.ones(shape, dtype=bool) if existing_mask is None else ~np.asarray(existing_mask, dtype=bool)
+    if not usable.any():
+        return None
+    row_lines = np.flatnonzero(usable.any(axis=1))
+    col_lines = np.flatnonzero(usable.any(axis=0))
+    return (
+        int(row_lines[0]),
+        int(row_lines[-1]),
+        min(width, row_lines.size // 16),
+        int(col_lines[0]),
+        int(col_lines[-1]),
+        min(width, col_lines.size // 16),
+    )
+
+
+def _along_an_edge_with_bounds(rows, columns, bounds, width):
+    if bounds is None or not len(rows):
+        return False
+    r0, r1, rband, c0, c1, cband = bounds
+    if (rows.max() < r0 + rband or rows.min() > r1 - rband) and np.ptp(columns) > 4 * width:
+        return True
+    if (columns.max() < c0 + cband or columns.min() > c1 - cband) and np.ptp(rows) > 4 * width:
+        return True
+    return False
 
 
 def _clip_line_to_image(anchor, direction, shape):
@@ -489,16 +520,8 @@ def _along_an_edge(rows, columns, existing_mask, shape, width):
     """
     if width <= 0 or not len(rows):
         return False
-    usable = np.ones(shape, dtype=bool) if existing_mask is None else ~np.asarray(existing_mask, dtype=bool)
-    if not usable.any():
-        return False
-    for across, along, axis in ((rows, columns, 0), (columns, rows, 1)):
-        lines = np.flatnonzero(usable.any(axis=1 - axis))
-        band = min(width, lines.size // 16)
-        in_band = across.max() < lines[0] + band or across.min() > lines[-1] - band
-        if in_band and np.ptp(along) > 4 * width:
-            return True
-    return False
+    bounds = _edge_bounds(existing_mask, shape, width)
+    return _along_an_edge_with_bounds(rows, columns, bounds, width)
 
 
 # Two geometries cover a trail equally well when the numbers of their rows differ by less than this factor.
@@ -890,7 +913,7 @@ def _detect_streaks_houghpeaks(data_sub, bkg_rms_map, existing_mask, config, pre
     if existing_mask is not None:
         bex = existing_mask[: bh * bfac, : bw * bfac].reshape(bh, bfac, bw, bfac).any(axis=(1, 3))
         snr = np.where(bex, 0.0, snr)
-    detect_img = _significance_image(data_sub, bkg_rms_map, existing_mask)
+    detect_img = None
     streak_mask = np.zeros(data_sub.shape, dtype=bool)
     accepted = []
     used = []
@@ -900,13 +923,19 @@ def _detect_streaks_houghpeaks(data_sub, bkg_rms_map, existing_mask, config, pre
     # nominal uses proper binned SNR for fainter trails.
     for sname, simg in (("strict", snr / bfac), ("nominal", snr)):
         binary = np.isfinite(simg) & (simg > thresh_sig)
+        n_px = int(np.count_nonzero(binary))
+        if n_px < min_votes:
+            print(f"    [houghpeaks:{sname}] {n_px} px, 0 peaks top=[]...")
+            continue
         H, thetas, rhos = hough_line(binary)
         peaks = hough_line_peaks(H, thetas, rhos, min_distance=1, threshold=min_votes, num_peaks=2 * max_candidates)
         n_peaks_total += len(peaks[0])
         top = ", ".join(
             "(%.1f,%.0f:%d)" % (float(np.degrees(t)), float(r), int(v)) for v, t, r in list(zip(*peaks))[:5]
         )
-        print(f"    [houghpeaks:{sname}] {int(binary.sum())} px, {len(peaks[0])} peaks top=[{top}]...")
+        print(f"    [houghpeaks:{sname}] {n_px} px, {len(peaks[0])} peaks top=[{top}]...")
+        if len(peaks[0]) > 0 and detect_img is None:
+            detect_img = _significance_image(data_sub, bkg_rms_map, existing_mask)
         for _, theta, rho_b in zip(*peaks):
             ti = int(np.argmin(np.abs(thetas - theta)))
             ri = int(np.argmin(np.abs(rhos - rho_b)))
@@ -960,9 +989,6 @@ def _contour_candidates(data_sub, existing_mask, bkg_rms_map, config):
     shape_cut = cfg["shape_cut"]
     area_cut = cfg["area_cut"]
     radius_dev_cut = cfg["radius_dev_cut"]
-    img = np.clip(data_sub, 0.0, None).astype(np.float32)
-    if existing_mask is not None:
-        img = np.where(existing_mask, 0.0, img)
     if bkg_rms_map is not None:
         # Detection threshold: the contour level is set from the median of the
         # *measured* RMS values, so sentinel pixels are excluded rather than
@@ -973,8 +999,63 @@ def _contour_candidates(data_sub, existing_mask, bkg_rms_map, config):
         scale = 1.0
     if not np.isfinite(scale) or scale <= 0:
         return []
-    contours = find_contours(img, thresh_sig * scale, fully_connected="high")
+    level = float(thresh_sig * scale)
     h, w = data_sub.shape
+    if level > 0.0:
+        # Every vertex of a fully_connected="high" level-set contour lies within
+        # 1 px of an 8-connected component of pixels >= level; components whose
+        # 1-px-padded bounding box cannot hold min_span or area_cut cannot yield
+        # a candidate, so run marching squares only on merged padded boxes of
+        # surviving components.
+        above = np.isfinite(data_sub) & (data_sub >= np.float32(level))
+        if existing_mask is not None:
+            above &= ~existing_mask
+        if not np.any(above):
+            return []
+        labeled, n_comp = ndi.label(above, structure=_TOUCHING_8)
+        boxes = []
+        for sl in ndi.find_objects(labeled):
+            if sl is None:
+                continue
+            sy, sx = sl
+            dy = sy.stop - sy.start
+            dx = sx.stop - sx.start
+            if (dy + 2) * (dx + 2) < area_cut:
+                continue
+            if np.hypot(dy + 2, dx + 2) < min_span:
+                continue
+            boxes.append((max(0, sy.start - 2), min(h, sy.stop + 2), max(0, sx.start - 2), min(w, sx.stop + 2)))
+        if not boxes:
+            return []
+        merged = []
+        for y0, y1, x0, x1 in boxes:
+            changed = True
+            while changed:
+                changed = False
+                kept = []
+                for my0, my1, mx0, mx1 in merged:
+                    if y0 <= my1 and my0 <= y1 and x0 <= mx1 and mx0 <= x1:
+                        y0, y1 = min(y0, my0), max(y1, my1)
+                        x0, x1 = min(x0, mx0), max(x1, mx1)
+                        changed = True
+                    else:
+                        kept.append((my0, my1, mx0, mx1))
+                merged = kept
+            merged.append((y0, y1, x0, x1))
+        contours = []
+        for y0, y1, x0, x1 in merged:
+            sub = np.clip(data_sub[y0:y1, x0:x1], 0.0, None).astype(np.float32)
+            if existing_mask is not None:
+                sub = np.where(existing_mask[y0:y1, x0:x1], 0.0, sub)
+            for c in find_contours(sub, level, fully_connected="high"):
+                c[:, 0] += y0
+                c[:, 1] += x0
+                contours.append(c)
+    else:
+        img = np.clip(data_sub, 0.0, None).astype(np.float32)
+        if existing_mask is not None:
+            img = np.where(existing_mask, 0.0, img)
+        contours = find_contours(img, level, fully_connected="high")
     out = []
     for contour in contours:
         y, x = contour[:, 0], contour[:, 1]
@@ -1081,8 +1162,13 @@ def _ransac_line(points, threshold, trials):
     def cross(chosen):
         return points @ normal[:, chosen] - offset[chosen]
 
-    batches = np.array_split(np.arange(trials), range(32, trials, 32))
-    counts = np.concatenate([np.count_nonzero(np.abs(cross(b)) < limit[b], axis=0) for b in batches])
+    counts = np.empty(trials, dtype=np.intp)
+    for b0 in range(0, trials, 64):
+        b1 = min(b0 + 64, trials)
+        c = points @ normal[:, b0:b1]
+        c -= offset[b0:b1]
+        np.abs(c, out=c)
+        counts[b0:b1] = np.count_nonzero(c < limit[b0:b1], axis=0)
     best = np.flatnonzero(counts == counts.max())
     if best.size > 1:
         scatter = [np.sum(cross(k) ** 2) / np.sum(step[k] ** 2) for k in best]
@@ -1178,7 +1264,9 @@ def _detect_trails_sparse_ransac(data_sub, bkg_rms_map, existing_mask, config):
     # without the bounds below a crowded field drains that budget one 1000-trial
     # fit at a time.
     coords = candidates = np.argwhere(residual_mask)
-    detect_img = _significance_image(data_sub, bkg_rms_map, existing_mask)
+    edge_band = config["mask_params"]["edge_band"]
+    edge_bounds = _edge_bounds(existing_mask, data_sub.shape, edge_band) if len(coords) >= min_inliers else None
+    detect_img = None
     while trail_idx < max_trails:
         coords = coords[residual_mask[coords[:, 0], coords[:, 1]]]
         if len(coords) < min_inliers:
@@ -1208,13 +1296,17 @@ def _detect_trails_sparse_ransac(data_sub, bkg_rms_map, existing_mask, config):
         p1 = inlier_coords[np.argmax(inlier_coords[:, sort_dim])]
         length = np.hypot(*(p1 - p0))
         density = np.count_nonzero(inliers) / max(length, 1.0)
-        if (
+        reject = (
             length < min_length
             or density < min_line_density
-            or _along_an_edge(*inlier_coords.T, existing_mask, data_sub.shape, config["mask_params"]["edge_band"])
+            or _along_an_edge_with_bounds(inlier_coords[:, 0], inlier_coords[:, 1], edge_bounds, edge_band)
             or not _denser_than_its_flanks(candidates, p0, p1, residual_threshold)
-            or _line_is_spike(data_sub, bkg_rms_map, detect_img, p0, p1, config["mask_params"])
-        ):
+        )
+        if not reject:
+            if detect_img is None:
+                detect_img = _significance_image(data_sub, bkg_rms_map, existing_mask)
+            reject = _line_is_spike(data_sub, bkg_rms_map, detect_img, p0, p1, config["mask_params"])
+        if reject:
             residual_mask[inlier_coords[:, 0], inlier_coords[:, 1]] = False
             rejected += 1
             if max_rejected > 0 and rejected >= max_rejected:
@@ -1463,13 +1555,19 @@ def frame_trail_family(data_sub, bkg_rms_map, existing_mask=None, config=None):
     min_length_px = cfg["min_length"]
     if data_sub is None:
         return None
-    values = np.clip(np.asarray(data_sub, dtype=np.float64), 0.0, None)
-    if existing_mask is not None:
-        values = np.where(existing_mask, 0.0, values)
     scale = robust_rms(bkg_rms_map, default=1.0) if bkg_rms_map is not None else 1.0
     if not np.isfinite(scale) or scale <= 0:
         return None
-    binary = np.isfinite(values) & (values > thresh_sig * scale)
+    thresh = float(thresh_sig * scale)
+    if thresh >= 0.0:
+        binary = np.isfinite(data_sub) & (data_sub > thresh)
+        if existing_mask is not None:
+            binary &= ~existing_mask
+    else:
+        values = np.clip(np.asarray(data_sub, dtype=np.float64), 0.0, None)
+        if existing_mask is not None:
+            values = np.where(existing_mask, 0.0, values)
+        binary = np.isfinite(values) & (values > thresh)
     if int(np.count_nonzero(binary)) < 4 * min_sources:
         return None
     components = _label_components(binary)

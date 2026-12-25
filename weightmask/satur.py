@@ -207,7 +207,10 @@ def _pile_up_start(finite_data, effective_full_scale, hist_params):
     """
     width = 0.02 * effective_full_scale
     first = hist_params["guard_fraction"] * effective_full_scale - 3 * width
-    if finite_data.size == 0 or np.median(finite_data) >= first:
+    if finite_data.size == 0:
+        return None
+    n_ge = int(np.count_nonzero(finite_data >= first))
+    if n_ge * 2 > finite_data.size or (n_ge * 2 == finite_data.size and np.median(finite_data) >= first):
         return None  # the sky itself lies there
     n_bins = int(np.ceil((hist_params["max_upper_factor"] * effective_full_scale - first) / width))
     edges = first + width * np.arange(n_bins + 1)
@@ -267,7 +270,7 @@ def detect_saturated_pixels(sci_data, sci_hdr, config):
     cfg = section_config("saturation", config)
     hist_params = cfg["histogram_params"]
     print("Attempting guarded histogram-based saturation detection...")
-    finite_data = sci_data[np.isfinite(sci_data)]
+    finite_data = sci_data.ravel() if np.issubdtype(sci_data.dtype, np.integer) else sci_data[np.isfinite(sci_data)]
     effective_full_scale, advisory = _estimate_effective_full_scale(sci_data, sci_hdr, cfg, finite_data)
     hist_level = estimate_saturation_robust_clump(
         sci_data, hist_params["hist_min_adu"], hist_params["hist_max_adu"], finite_data=finite_data
@@ -392,9 +395,11 @@ def grow_bleed_trails(sci_data, sat_mask, sky_map, bkg_rms_map, config):
 
     # Horizontal dilation for safety (optional)
     h_dilation = config["bleed_grow_horizontal"]
-    if h_dilation > 0:
-        selem = np.ones((1, 2 * h_dilation + 1), dtype=bool)
-        new_mask = scipy.ndimage.binary_dilation(new_mask, structure=selem)
+    if h_dilation > 0 and np.any(new_mask):
+        orig = new_mask.copy()
+        for shift in range(1, h_dilation + 1):
+            new_mask[:, shift:] |= orig[:, :-shift]
+            new_mask[:, :-shift] |= orig[:, shift:]
 
     print(f"    Bleed trail growth added {np.count_nonzero(new_mask & ~sat_mask)} pixels.")
     return new_mask
