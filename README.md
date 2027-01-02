@@ -1,3 +1,5 @@
+> **Archived.** This fork is retired: use [astroai/weightmask](https://github.com/astroai/weightmask), which holds its one change (astroai/weightmask#88) and builds on it (#89). It stays readable because older ShapePipe lock files point to commit `eec96b2` here.
+
 # weightmask
 
 [![CI](https://github.com/astroai/weightmask/actions/workflows/ci.yml/badge.svg)](https://github.com/astroai/weightmask/actions/workflows/ci.yml)
